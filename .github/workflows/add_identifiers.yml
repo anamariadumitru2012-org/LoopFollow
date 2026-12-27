@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 env:
-  FASTLANE_SKIP_UPDATE_CHECK: true
+  FASTLANE_SKIP_UPDATE_CHECK: "true"
 
 jobs:
   validate:
@@ -15,30 +15,61 @@ jobs:
   identifiers:
     name: Add Identifiers
     needs: validate
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64]
+    permissions:
+      contents: read
+    env:
+      BUNDLE_PATH: vendor/bundle
+    defaults:
+      run:
+        shell: bash
     steps:
-      # Checks-out the repo
       - name: Checkout Repo
         uses: actions/checkout@v5
-        
-      # Patch Fastlane Match to not print tables
-      - name: Patch Match Tables
+        with:
+          persist-credentials: false
+
+      - name: Configure Homebrew Ruby and Bundler
         run: |
-          TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
-          if [ -f "$TABLE_PRINTER_PATH" ]; then
-            sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
-          else
-            echo "table_printer.rb not found"
+          set -euo pipefail
+          ruby_bin=/opt/homebrew/opt/ruby/bin
+          if [[ ! -x "$ruby_bin/ruby" ]]; then
+            echo "::error::Homebrew Ruby missing. Run brew install ruby on the Mac."
             exit 1
           fi
+          export PATH="$ruby_bin:/opt/homebrew/bin:$PATH"
+          gem_bin="$(ruby -rrubygems -e 'print Gem.bindir')"
+          export PATH="$gem_bin:$PATH"
+          printf '%s\n' /opt/homebrew/bin "$ruby_bin" "$gem_bin" >> "$GITHUB_PATH"
+          ruby -v
+          version="$(awk '/^BUNDLED WITH$/ {getline; print $1; exit}' Gemfile.lock)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cannot read Bundler version from Gemfile.lock."
+            exit 1
+          fi
+          if ! bundle "_${version}_" --version; then
+            echo "::error::Run $ruby_bin/gem install bundler -v $version --no-document on the Mac."
+            exit 1
+          fi
+          echo "BUNDLER_VERSION=$version" >> "$GITHUB_ENV"
 
-      # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
-      - name: Sync clock
-        run: sudo sntp -sS time.windows.com
-        
-      # Create or update identifiers for app
+      - name: Install project dependencies
+        run: bundle "_${BUNDLER_VERSION}_" install
+
+      - name: Patch Match Tables in the project bundle
+        run: |
+          set -euo pipefail
+          gem_dir="$(bundle show fastlane)"
+          printer="$gem_dir/match/lib/match/table_printer.rb"
+          root="$(cd vendor/bundle && pwd -P)"
+          if [[ ! -f "$printer" || "$(ruby -e 'puts File.realpath(ARGV[0])' "$printer")" != "$root/"* ]]; then
+            echo "::error::Expected Fastlane Match under vendor/bundle."
+            exit 1
+          fi
+          sed -i "" '/puts(Terminal::Table.new(params))/d' "$printer"
+
       - name: Fastlane Provision
-        run: fastlane identifiers
+        run: bundle exec fastlane identifiers
         env:
           TEAMID: ${{ secrets.TEAMID }}
           GH_PAT: ${{ secrets.GH_PAT }}
