@@ -1,6 +1,5 @@
 name: 3. Create Certificates
 run-name: Create Certificates (${{ github.ref_name }})
-
 on: [workflow_call, workflow_dispatch]
 
 env:
@@ -10,7 +9,8 @@ env:
   FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
   FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
   FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-  FASTLANE_SKIP_UPDATE_CHECK: true
+  FASTLANE_SKIP_UPDATE_CHECK: "true"
+  BUNDLE_PATH: vendor/bundle
 
 jobs:
   validate:
@@ -21,115 +21,152 @@ jobs:
   create_certs:
     name: Certificates
     needs: validate
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64]
     outputs:
       new_certificate_needed: ${{ steps.set_output.outputs.new_certificate_needed }}
-
     steps:
-
-      # Checks-out the repo
       - name: Checkout Repo
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
-      # Patch Fastlane Match    not print tables
-      - name: Patch Match Tables
+      - name: Configure Homebrew Ruby and Bundler
+        shell: bash
         run: |
-          TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
-          if [ -f "$TABLE_PRINTER_PATH" ]; then
-            sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
-          else
-            echo "table_printer.rb not found"
+          set -euo pipefail
+          ruby_bin=/opt/homebrew/opt/ruby/bin
+          if [[ ! -x "$ruby_bin/ruby" ]]; then
+            echo "::error::Install Ruby on the runner with brew install ruby."
             exit 1
           fi
+          export PATH="$ruby_bin:/opt/homebrew/bin:$PATH"
+          gem_bin="$(ruby -rrubygems -e 'print Gem.bindir')"
+          export PATH="$gem_bin:$PATH"
+          printf '%s\n' /opt/homebrew/bin "$ruby_bin" "$gem_bin" >> "$GITHUB_PATH"
+          ruby -v
+          version="$(awk '/^BUNDLED WITH$/ {getline; print $1; exit}' Gemfile.lock)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cannot read Bundler version from Gemfile.lock."
+            exit 1
+          fi
+          if ! bundle "_${version}_" --version; then
+            echo "::error::Install Bundler on the Mac with $ruby_bin/gem install bundler -v $version --no-document"
+            exit 1
+          fi
+          echo "BUNDLER_VERSION=$version" >> "$GITHUB_ENV"
 
-      # Install project dependencies
-      - name: Install Project Dependencies
-        run: bundle install
+      - name: Install project dependencies
+        run: bundle "_${BUNDLER_VERSION}_" install
 
-      # Create or update Distribution certificate and provisioning profiles
-      - name: Check and create or update Distribution certificate and profiles if needed
+      - name: Patch Match Tables in the project bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          gem_dir="$(bundle show fastlane)"
+          printer="$gem_dir/match/lib/match/table_printer.rb"
+          root="$(cd vendor/bundle && pwd -P)"
+          if [[ ! -f "$printer" || "$(ruby -e 'puts File.realpath(ARGV[0])' "$printer")" != "$root/"* ]]; then
+            echo "::error::Expected Fastlane Match under vendor/bundle."
+            exit 1
+          fi
+          sed -i "" '/puts(Terminal::Table.new(params))/d' "$printer"
+
+      - name: Check and create or update Distribution certificate and profiles
         id: certs
         run: |
-          echo "Running Fastlane certs lane..."
-          # Continue on errors without annotating an exit code; set_output fails the job if no renewal follows
           if bundle exec fastlane certs; then
-            echo "certs_failed=false" >> $GITHUB_OUTPUT
+            echo "certs_failed=false" >> "$GITHUB_OUTPUT"
           else
-            echo "certs_failed=true" >> $GITHUB_OUTPUT
+            echo "certs_failed=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Check Distribution certificate and launch Nuke certificates if needed
-        run: bundle exec fastlane check_and_renew_certificates
+      - name: Check Distribution certificate renewal status
         id: check_certs
+        run: bundle exec fastlane check_and_renew_certificates
 
-      - name: Set output and annotations based on Fastlane result
+      - name: Set certificate status and check renewal conditions
         id: set_output
+        env:
+          ENABLE_NUKE_CERTS: ${{ vars.ENABLE_NUKE_CERTS }}
+          FORCE_NUKE_CERTS: ${{ vars.FORCE_NUKE_CERTS }}
+          CERTS_FAILED: ${{ steps.certs.outputs.certs_failed }}
         run: |
-          CERT_STATUS_FILE="${{ github.workspace }}/fastlane/new_certificate_needed.txt"
-          # Convert to lowercase for case-insensitive comparison
-          ENABLE_NUKE_CERTS=$(echo "${{ vars.ENABLE_NUKE_CERTS }}" | tr '[:upper:]' '[:lower:]')
-          FORCE_NUKE_CERTS=$(echo "${{ vars.FORCE_NUKE_CERTS }}" | tr '[:upper:]' '[:lower:]')
-
-          if [ -f "$CERT_STATUS_FILE" ]; then
-            CERT_STATUS=$(cat "$CERT_STATUS_FILE" | tr -d '\n' | tr -d '\r') # Read file content and strip newlines
-            echo "new_certificate_needed: $CERT_STATUS"
-            echo "new_certificate_needed=$CERT_STATUS" >> $GITHUB_OUTPUT
+          status_file="$GITHUB_WORKSPACE/fastlane/new_certificate_needed.txt"
+          status=false
+          if [ -f "$status_file" ]; then
+            status="$(tr -d '\r\n' < "$status_file" | tr '[:upper:]' '[:lower:]')"
+            case "$status" in
+              true|false) ;;
+              *) echo "::error::Unexpected certificate status. Check Fastlane logs."; exit 1 ;;
+            esac
           else
             echo "Certificate status file not found. Defaulting to false."
-            echo "new_certificate_needed=false" >> $GITHUB_OUTPUT
           fi
-
-          # Check if ENABLE_NUKE_CERTS is not set to true when certs are valid
-          if [ "$CERT_STATUS" != "true" ] && [ "$ENABLE_NUKE_CERTS" != "true" ]; then
-            echo "::notice::🔔 Automated renewal of certificates is disabled because the repository variable ENABLE_NUKE_CERTS is not set to 'true'."
+          echo "new_certificate_needed=$status" >> "$GITHUB_OUTPUT"
+          enabled="$(printf '%s' "$ENABLE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')"
+          forced="$(printf '%s' "$FORCE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')"
+          if [ "$forced" = true ]; then
+            echo "::warning::FORCE_NUKE_CERTS is enabled. Revocation is forced if this job succeeds."
           fi
-
-          # Check if ENABLE_NUKE_CERTS is not set to true when certs are not valid
-          if [ "$CERT_STATUS" = "true" ] && [ "$ENABLE_NUKE_CERTS" != "true" ]; then
-            echo "::error::❌ No valid distribution certificate found. Automated renewal of certificates was skipped because the repository variable ENABLE_NUKE_CERTS is not set to 'true'."
+          if [ "$enabled" != true ]; then
+            if [ "$status" = true ]; then
+              echo "::error::No valid Distribution certificate found. Automatic renewal is disabled."
+              exit 1
+            fi
+            echo "::notice::Automatic renewal is disabled."
+          fi
+          if [ "$CERTS_FAILED" = true ] && [ "$status" != true ] && [ "$forced" != true ]; then
+            echo "::error::Fastlane Match failed and no renewal is scheduled. Check Match-Secrets and the Fastlane log."
             exit 1
           fi
 
-          # Check if FORCE_NUKE_CERTS is set to true
-          if [ "$FORCE_NUKE_CERTS" = "true" ]; then
-            echo "::warning::‼️ Nuking of certificates was forced because the repository variable FORCE_NUKE_CERTS is set to 'true'."
-          fi
-
-          # Fail if the certificate setup failed and no renewal will replace it
-          if [ "${{ steps.certs.outputs.certs_failed }}" = "true" ] && [ "$CERT_STATUS" != "true" ] && [ "$FORCE_NUKE_CERTS" != "true" ]; then
-            echo "::error::❌ Fastlane Match could not use the Distribution certificate in your Match-Secrets repository, and automated renewal will not run because another valid certificate exists. Delete https://github.com/${{ github.repository_owner }}/Match-Secrets and run action again: https://loopkit.github.io/loopdocs/browser/bb-errors/#delete-match-secrets"
-            exit 1
-          fi
-
-  # Nuke Certs if needed, and if the repository variable ENABLE_NUKE_CERTS is set to 'true', or if FORCE_NUKE_CERTS is set to 'true', which will always force certs to be nuked
   nuke_certs:
     name: Nuke certificates
     needs: [validate, create_certs]
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64]
     if: ${{ (needs.create_certs.outputs.new_certificate_needed == 'true' && vars.ENABLE_NUKE_CERTS == 'true') || vars.FORCE_NUKE_CERTS == 'true' }}
     steps:
-      - name: Output from step id 'check_certs'
-        run: echo "new_certificate_needed=${{ needs.create_certs.outputs.new_certificate_needed }}"
-
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
-      - name: Install dependencies
-        run: bundle install
+      - name: Configure Homebrew Ruby and Bundler
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby_bin=/opt/homebrew/opt/ruby/bin
+          if [[ ! -x "$ruby_bin/ruby" ]]; then
+            echo "::error::Install Ruby on the runner with brew install ruby."
+            exit 1
+          fi
+          export PATH="$ruby_bin:/opt/homebrew/bin:$PATH"
+          gem_bin="$(ruby -rrubygems -e 'print Gem.bindir')"
+          export PATH="$gem_bin:$PATH"
+          printf '%s\n' /opt/homebrew/bin "$ruby_bin" "$gem_bin" >> "$GITHUB_PATH"
+          ruby -v
+          version="$(awk '/^BUNDLED WITH$/ {getline; print $1; exit}' Gemfile.lock)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cannot read Bundler version from Gemfile.lock."
+            exit 1
+          fi
+          if ! bundle "_${version}_" --version; then
+            echo "::error::Install Bundler on the Mac with $ruby_bin/gem install bundler -v $version --no-document"
+            exit 1
+          fi
+          echo "BUNDLER_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install project dependencies
+        run: bundle "_${BUNDLER_VERSION}_" install
 
       - name: Run Fastlane nuke_certs
-        run: |
-          set -e # Set error immediately after this step if error occurs
-          bundle exec fastlane nuke_certs
+        run: bundle exec fastlane nuke_certs
 
-      - name: Recreate Distribution certificate after nuking
-        run: |
-          set -e # Set error immediately after this step if error occurs
-          bundle exec fastlane certs
+      - name: Recreate Distribution certificate after revocation
+        run: bundle exec fastlane certs
 
-      - name: Add success annotations for nuke and certificate recreation
-        if: ${{ success() }}
+      - name: Report certificate recreation
         run: |
-          echo "::warning::⚠️ All Distribution certificates and TestFlight profiles have been revoked and recreated."
-          echo "::warning::❗️ If you have other apps being distributed by GitHub Actions / Fastlane / TestFlight that does not renew certificates automatically, please run the '3. Create Certificates' workflow for each of these apps to allow these apps to be built."
-          echo "::warning::✅ But don't worry about your existing TestFlight builds, they will keep working!"
+          echo "::warning::Distribution certificates and TestFlight profiles were revoked and recreated."
+          echo "::warning::Other apps on this team may require certificate setup before their next build."
+
