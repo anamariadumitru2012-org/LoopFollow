@@ -7,7 +7,7 @@ on:
     #   Later logic builds if there are updates or if it is the 2nd Sunday of the month
     - cron: "17 10 * * 0" # Sunday at UTC 10:17
 
-env:  
+env:
   GH_PAT: ${{ secrets.GH_PAT }}
   UPSTREAM_REPO: loopandlearn/LoopFollow
   UPSTREAM_BRANCH: ${{ github.ref_name }} # branch on upstream repository to sync from (replace with specific branch name if needed)
@@ -17,7 +17,7 @@ env:
 jobs:
   # use a single runner for these sequential steps
   check_status:
-    runs-on: self-hosted
+    runs-on: [self-hosted, macOS, ARM64]
     name: Check status to decide whether to build
     permissions:
       contents: write
@@ -32,14 +32,14 @@ jobs:
         id: workflow-permission
         run: |
           # Validate Access Token
-          
+
           # Ensure that gh exit codes are handled when output is piped.
           set -o pipefail
-          
+
           # Define patterns to validate the access token (GH_PAT) and distinguish between classic and fine-grained tokens.
           GH_PAT_CLASSIC_PATTERN='^ghp_[a-zA-Z0-9]{36}$'
           GH_PAT_FINE_GRAINED_PATTERN='^github_pat_[a-zA-Z0-9]{22}_[a-zA-Z0-9]{59}$'
-          
+
           # Validate Access Token (GH_PAT)
           if [ -z "$GH_PAT" ]; then
             failed=true
@@ -54,7 +54,7 @@ jobs:
               unknown_format=true
               echo "The GH_PAT secret does not have a known token format."
             fi
-            
+
             # Attempt to capture the x-oauth-scopes scopes of the token.
             if ! scopes=$(curl -sS -f -I -H "Authorization: token $GH_PAT" https://api.github.com | { grep -i '^x-oauth-scopes:' || true; } | cut -d ' ' -f2- | tr -d '\r'); then
               failed=true
@@ -81,7 +81,7 @@ jobs:
               echo "has_permission=true" >> $GITHUB_OUTPUT
             fi
           fi
-          
+
           # Exit unsuccessfully if secret validation failed.
           if [ $failed ]; then
             exit 2
@@ -141,8 +141,8 @@ jobs:
       - name: Check if this is the second time this day-of-week happens this month
         id: date-check
         run: |
-          DAY_OF_MONTH=$(date +%-d)
-          WEEK_OF_MONTH=$(( ($(date +%-d) - 1) / 7 + 1 ))
+          DAY_OF_MONTH=$(date -u +%d)
+          WEEK_OF_MONTH=$(( (10#$DAY_OF_MONTH - 1) / 7 + 1 ))
           if [[ $WEEK_OF_MONTH -eq 2 ]]; then
             echo "is_second_instance=true" >> "$GITHUB_OUTPUT"
           else
@@ -155,7 +155,7 @@ jobs:
   cancel_when_no_build:
     needs: check_status
     name: Cancel run when there is nothing to build
-    runs-on: ubuntu-26.04
+    runs-on: [self-hosted, macOS, ARM64]
     permissions:
       actions: write
     if: |
@@ -168,6 +168,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "Repository is up to date and no monthly build is due — cancelling this run so it is not reported as a successful build." >> "$GITHUB_STEP_SUMMARY"
+          export PATH="/opt/homebrew/bin:$PATH"
           gh run cancel ${{ github.run_id }} --repo ${{ github.repository }}
           # Keep the job alive until the cancellation lands, so the run ends as
           # "cancelled" rather than completing successfully first.
@@ -189,8 +190,10 @@ jobs:
   # Builds the app
   build:
     name: Build
+    env:
+      BUNDLE_PATH: vendor/bundle
     needs: [check_certs, check_status]
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64]
     permissions:
       contents: write
     if:
@@ -199,8 +202,23 @@ jobs:
         (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
         (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
     steps:
-      - name: Select Xcode version
-        run: "sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer"
+      - name: Select local Xcode 27 and Homebrew tools
+        shell: bash
+        run: |
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          if [[ -x /opt/homebrew/opt/ruby/bin/ruby ]]; then
+            echo "/opt/homebrew/opt/ruby/bin" >> "$GITHUB_PATH"
+          fi
+          for dev in "$(xcode-select -p 2>/dev/null || true)" /Applications/Xcode.app/Contents/Developer /Applications/Xcode_27*.app/Contents/Developer /Applications/Xcode-27*.app/Contents/Developer; do
+            [[ -x "$dev/usr/bin/xcodebuild" ]] || continue
+            if version=$(DEVELOPER_DIR="$dev" xcodebuild -version) && [[ "$version" == "Xcode 27."* ]]; then
+              echo "$version"
+              echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::Xcode 27 required. Install and open Xcode 27 on the Mac and complete first launch setup."
+          exit 1
 
       - name: Checkout Repo for building
         uses: actions/checkout@v5
@@ -209,24 +227,24 @@ jobs:
           submodules: recursive
           ref: ${{ env.TARGET_BRANCH }}
 
-      # Patch Fastlane Match to not print tables
-      - name: Patch Match Tables
+      - name: Install Project Dependencies
         run: |
-          TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
-          if [ -f "$TABLE_PRINTER_PATH" ]; then
-            sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
-          else
-            echo "table_printer.rb not found"
+          ruby --version
+          bundle --version
+          bundle install
+
+      # Restrict the original Match patch to the local project bundle.
+      - name: Patch Match Tables
+        shell: bash
+        run: |
+          gem_dir=$(bundle show fastlane)
+          printer="$gem_dir/match/lib/match/table_printer.rb"
+          bundle_root="$(cd vendor/bundle && pwd -P)"
+          if [[ ! -f "$printer" || "$(ruby -e 'puts File.realpath(ARGV[0])' "$printer")" != "$bundle_root/"* ]]; then
+            echo "::error::Expected Fastlane Match under vendor/bundle."
             exit 1
           fi
-
-      # Install project dependencies
-      - name: Install Project Dependencies
-        run: bundle install
-
-      # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
-      - name: Sync clock
-        run: sudo sntp -sS time.windows.com
+          sed -i "" '/puts(Terminal::Table.new(params))/d' "$printer"
 
       # Build signed IPA file
       - name: Fastlane Build & Archive
