@@ -17,7 +17,7 @@ env:
 jobs:
   # use a single runner for these sequential steps
   check_status:
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: self-hosted
     name: Check status to decide whether to build
     permissions:
       contents: write
@@ -27,6 +27,16 @@ jobs:
 
     # Check GH_PAT, sync repository, check day in month
     steps:
+      - name: Show local runner and workflow revision
+        shell: bash
+        run: |
+          if [[ "$RUNNER_NAME" != "MacBook-Air" || "$RUNNER_OS" != "macOS" || "$RUNNER_ARCH" != "ARM64" ]]; then
+            echo "::error::This workflow expects MacBook-Air / macOS / ARM64."
+            exit 1
+          fi
+          printf 'Runner: %s (%s, %s)\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH"
+          printf 'Workflow: %s\nCommit: %s\n' "$GITHUB_WORKFLOW_REF" "$GITHUB_SHA"
+
 
       - name: Access
         id: workflow-permission
@@ -155,7 +165,7 @@ jobs:
   cancel_when_no_build:
     needs: check_status
     name: Cancel run when there is nothing to build
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: self-hosted
     permissions:
       actions: write
     if: |
@@ -163,6 +173,16 @@ jobs:
         !(vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') &&
         !(vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true')
     steps:
+      - name: Show local runner and workflow revision
+        shell: bash
+        run: |
+          if [[ "$RUNNER_NAME" != "MacBook-Air" || "$RUNNER_OS" != "macOS" || "$RUNNER_ARCH" != "ARM64" ]]; then
+            echo "::error::This workflow expects MacBook-Air / macOS / ARM64."
+            exit 1
+          fi
+          printf 'Runner: %s (%s, %s)\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH"
+          printf 'Workflow: %s\nCommit: %s\n' "$GITHUB_WORKFLOW_REF" "$GITHUB_SHA"
+
       - name: Cancel the run
         env:
           GH_TOKEN: ${{ github.token }}
@@ -193,7 +213,7 @@ jobs:
     env:
       BUNDLE_PATH: vendor/bundle
     needs: [check_certs, check_status]
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: self-hosted
     permissions:
       contents: write
     if:
@@ -202,6 +222,16 @@ jobs:
         (vars.SCHEDULED_BUILD != 'false' && needs.check_status.outputs.IS_SECOND_IN_MONTH == 'true') ||
         (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
     steps:
+      - name: Show local runner and workflow revision
+        shell: bash
+        run: |
+          if [[ "$RUNNER_NAME" != "MacBook-Air" || "$RUNNER_OS" != "macOS" || "$RUNNER_ARCH" != "ARM64" ]]; then
+            echo "::error::This workflow expects MacBook-Air / macOS / ARM64."
+            exit 1
+          fi
+          printf 'Runner: %s (%s, %s)\n' "$RUNNER_NAME" "$RUNNER_OS" "$RUNNER_ARCH"
+          printf 'Workflow: %s\nCommit: %s\n' "$GITHUB_WORKFLOW_REF" "$GITHUB_SHA"
+
       - name: Select local Xcode 27 and Homebrew tools
         shell: bash
         run: |
