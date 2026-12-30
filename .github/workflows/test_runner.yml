@@ -1,0 +1,19 @@
+name: Test runner MacBook
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  exact:
+    name: A - LoopFollow labels
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 2
+    steps:
+      - name: Identify runner
+        run: echo "$RUNNER_NAME / $RUNNER_OS / $RUNNER_ARCH"
+  basic:
+    name: B - self-hosted only
+    runs-on: self-hosted
+    timeout-minutes: 2
+    steps:
+      - name: Identify runner
+        run: echo "$RUNNER_NAME / $RUNNER_OS / $RUNNER_ARCH"
